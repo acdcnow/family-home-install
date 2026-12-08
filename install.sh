@@ -42,6 +42,10 @@ HTTPS_PORT="${HTTPS_PORT:-443}"
 HTTP_PORT="${HTTP_PORT:-80}"
 NODE_VERSION="${NODE_VERSION:-lts}"
 DEBIAN_MAJOR="${DEBIAN_MAJOR:-13}"
+UNPRIVILEGED="${UNPRIVILEGED:-1}"
+[[ "${PRIVILEGED:-0}" == "1" ]] && UNPRIVILEGED=0
+FEATURES="${FEATURES-}"
+SWAP="${SWAP:-}"
 
 TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 ASSUME_DEFAULTS=0
@@ -73,10 +77,16 @@ Optionen:
   --defaults, -y      keine Rückfragen (CTID automatisch, DHCP, Standardgröße)
   --dry-run           nur zeigen, was passieren würde – ohne Änderungen
   --update            Code im bestehenden Container erneuern, Daten bleiben
+  --privileged        Container privilegiert anlegen (wenn der Start scheitert)
   --token <PAT>       GitHub-Token (sonst $GH_TOKEN, $GITHUB_TOKEN oder Abfrage)
   --repo <owner/name> anderes Quell-Repository
   --ref <branch>      anderer Zweig (Standard: main)
   --help
+
+Umgebung: CTID, CT_HOSTNAME, IP_CIDR (dhcp oder CIDR), GATEWAY, STORAGE,
+  TEMPLATE_STORAGE, BRIDGE, CT_MEMORY, CT_CORES, CT_DISK, HTTPS_PORT,
+  HTTP_PORT, NODE_VERSION, DEBIAN_MAJOR, PRIVILEGED=1, FEATURES=<leer|keyctl=1|
+  nesting=1>, SWAP=<MB>
 TEXT
 }
 
@@ -85,6 +95,7 @@ while [[ $# -gt 0 ]]; do
     --defaults|-y|--yes) ASSUME_DEFAULTS=1 ;;
     --dry-run|--dry) DRY_RUN=1 ;;
     --update) UPDATE_ONLY=1 ;;
+    --privileged) UNPRIVILEGED=0 ;;
     --token) TOKEN="${2:-}"; shift ;;
     --token=*) TOKEN="${1#*=}" ;;
     --repo) APP_REPO="${2:-}"; shift ;;
@@ -374,6 +385,11 @@ info "Hostname:       $CT_HOSTNAME"
 info "Netzwerk:       $([[ "$IP_CIDR" == "dhcp" ]] && echo "DHCP" || echo "$IP_CIDR (Gateway $GATEWAY)")"
 info "Storage:        $STORAGE (Template: $TEMPLATE_STORAGE)"
 info "Größe:          ${CT_MEMORY} MB RAM, ${CT_CORES} vCPU, ${CT_DISK} GB Disk"
+if [[ "$UNPRIVILEGED" == "1" ]]; then
+  info "Container-Typ:  unprivilegiert (empfohlen)"
+else
+  info "Container-Typ:  privilegiert (PRIVILEGED=1)"
+fi
 info "Ports:          ${HTTPS_PORT} HTTPS, ${HTTP_PORT} HTTP"
 info "Node.js:        $NODE_VERSION"
 info "Quelle:         $APP_REPO @ $APP_REF"
@@ -413,6 +429,9 @@ HTTPS_PORT="$HTTPS_PORT" \
 HTTP_PORT="$HTTP_PORT" \
 NODE_VERSION="$NODE_VERSION" \
 DEBIAN_MAJOR="$DEBIAN_MAJOR" \
+UNPRIVILEGED="$UNPRIVILEGED" \
+FEATURES="$FEATURES" \
+SWAP="$SWAP" \
 APP_TARBALL="$TARBALL" \
 bash "$SRC/deploy/proxmox-create-lxc.sh"
 

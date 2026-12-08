@@ -75,6 +75,45 @@ CTID=131 IP_CIDR=192.168.1.51/24 GATEWAY=192.168.1.1 CT_MEMORY=1024 HTTPS_PORT=8
   bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/install.sh)"
 ```
 
+## Wenn der Container nicht startet
+
+Meldungen wie
+
+```
+sync_wait: 34 An error occurred in another process (expected sequence number 7)
+__lxc_start: 2288 Failed to spawn container "130"
+startup for container '130' failed
+```
+
+heißen: der Container ist angelegt, aber das **Hostsystem** konnte ihn nicht
+starten – nicht die App. Der Installer erkennt das, bricht kontrolliert ab und
+druckt automatisch `pct config`, den Dienststatus, das Journal und die letzten
+Kernel-Meldungen, damit die Ursache sichtbar wird.
+
+Häufigste Ursache: User-Namespaces/AppArmor auf dem Host (typisch bei ARM-Boards
+oder Proxmox-Installationen ohne AppArmor). Dann neu bauen – ein Versuch pro Zeile:
+
+```bash
+pct destroy 130 && PRIVILEGED=1 bash -c "$(curl -fsSL …/install.sh)"
+pct destroy 130 && bash -c "$(curl -fsSL …/install.sh)"     # noch einmal, oft reicht das
+```
+
+Weitere Stellschrauben:
+
+| Variable / Option | Wirkung |
+| --- | --- |
+| `PRIVILEGED=1` bzw. `--privileged` | Container ohne User-Namespace – behebt viele Startprobleme |
+| `FEATURES=` (leer) | ohne `nesting` (Standard seit dieser Version; nur für Docker im Container nötig) |
+| `FEATURES=keyctl=1` | Alternative Feature-Kombination |
+| `SWAP=<MB>` | eigenes Swap-Limit setzen (Standard: Proxmox-Vorgabe) |
+| `pvesm status`, `df -h` | Storage aktiv? Platz vorhanden? |
+
+Diagnose nachträglich (auf dem Host, im entpackten Repository):
+
+```bash
+bash deploy/proxmox-create-lxc.sh --diagnose 130
+```
+
 ## Was danach zu tun ist
 
 1. **Startpasswort ändern** – Konten `markus`, `babsi` (Admin), `julia`, `manuel`
