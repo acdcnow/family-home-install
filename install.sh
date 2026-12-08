@@ -71,6 +71,12 @@ info() { printf '  %s\n' "$*"; }
 warn() { printf '\033[1;33m  %s\033[0m\n' "$*"; }
 die() { printf '\n\033[1;31m!! %s\033[0m\n' "$*" >&2; exit 1; }
 
+# Major-Version des Proxmox-Managers (z. B. 9), leer wenn nicht vorhanden.
+pve_major() {
+  command -v pveversion >/dev/null 2>&1 || return 0
+  pveversion 2>/dev/null | sed -n 's|^pve-manager/\([0-9][0-9]*\).*|\1|p' | head -n1 || true
+}
+
 # Prüft den Host selbst – ohne Token, ohne Download. Zeigt, ob der Host
 # Container starten kann und welche Storages nutzbar sind.
 probe_host() {
@@ -97,6 +103,14 @@ probe_host() {
   printf '  %-20s %s\n' "User-Namespaces" "$userns"
   printf '  %-20s %s\n' "LXC-Version" "$(lxc-start --version 2>/dev/null || echo unbekannt)"
   printf '  %-20s %s\n' "Architektur" "$(dpkg --print-architecture 2>/dev/null || uname -m)"
+
+  local major
+  major="$(pve_major)"
+  if [[ -n "$major" && "$major" -lt 9 ]]; then
+    printf '\n'
+    warn "Proxmox VE $major erkannt: Debian-13-Container (systemd 257) starten dort mit"
+    warn "sync_wait-Fehlern. Der Installer nimmt automatisch Debian 12 – das läuft dort."
+  fi
 
   if command -v pvesm >/dev/null 2>&1; then
     printf '\n== Storages (Disk = rootdir, Template = vztmpl)\n'
@@ -192,6 +206,15 @@ if ! command -v whiptail >/dev/null; then
 fi
 HAVE_WHIPTAIL=0
 command -v whiptail >/dev/null && HAVE_WHIPTAIL=1
+
+# Debian 13 bringt systemd 257 – das kann erst Proxmox VE 9 starten. Auf älteren
+# Hosts scheitert der Start mit "sync_wait: 34 … Failed to spawn": dann Debian 12.
+PVE_MAJOR="$(pve_major)"
+if [[ -n "$PVE_MAJOR" && "$PVE_MAJOR" -lt 9 && "$DEBIAN_MAJOR" -eq 13 ]]; then
+  warn "Proxmox VE $PVE_MAJOR kann Debian 13 (systemd 257) nicht starten."
+  warn "Es wird Debian 12 verwendet – die App ist identisch."
+  DEBIAN_MAJOR=12
+fi
 
 # ------------------------------------------------------------------ Dialoge ---
 wt() { whiptail --backtitle "Familienplan – Proxmox LXC" --title "Familienplan" "$@"; }
@@ -540,6 +563,7 @@ fi
 say "Einstellungen"
 info "Container-ID:   $TARGET_CTID"
 info "Hostname:       $CT_HOSTNAME"
+info "Debian:         $DEBIAN_MAJOR (Template)"
 info "Netzwerk:       $([[ "$IP_CIDR" == "dhcp" ]] && echo "DHCP" || echo "$IP_CIDR (Gateway $GATEWAY)")"
 info "Storage:        $STORAGE (Template: $TEMPLATE_STORAGE)"
 info "Größe:          ${CT_MEMORY} MB RAM, ${CT_CORES} vCPU, ${CT_DISK} GB Disk"

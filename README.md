@@ -9,10 +9,10 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-inst
 
 Das Skript fragt Container-ID, **Storage für die Disk** und Netzwerk ab, holt die
 App aus dem (privaten) Quell-Repository `acdcnow/family-home`, legt einen
-**Debian-13-Container** an und installiert **Node.js in der neuesten LTS-Version**,
-Dienstbenutzer, Datenordner, selbstsigniertes Zertifikat und einen
-`systemd`-Dienst mit Autostart und Healthcheck. Am Ende steht die Adresse im
-Heimnetz.
+**Debian-13-Container** an (auf Proxmox VE 8 und älter automatisch Debian 12) und
+installiert **Node.js in der neuesten LTS-Version**, Dienstbenutzer, Datenordner,
+selbstsigniertes Zertifikat und einen `systemd`-Dienst mit Autostart und
+Healthcheck. Am Ende steht die Adresse im Heimnetz.
 
 Bei der Storage-Frage stehen **alle Storages dieses Hosts** mit Typ und freiem
 Platz zur Auswahl, z. B. `local-zfs (zfspool, 99 GiB frei)` oder
@@ -112,15 +112,49 @@ druckt automatisch `pct config`, den Dienststatus, das Journal, die letzten
 Kernel-Meldungen – und, wenn ein bekanntes Muster im Journal steht, die passende
 Ursache samt Fix.
 
-**Der häufigste Fall bei Debian 13:**
+### Erst diagnostizieren (ein Befehl, ohne Token, ändert nichts)
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/diagnose.sh)"
+```
+
+Das Skript liest nur und zeigt: Proxmox-Version, Kernel, Architektur,
+AppArmor-Status, User-Namespaces, LXC-Version, alle Storages, die Konfiguration
+des Containers **inklusive Dateisystem der Wurzel-Disk**, das Journal von
+`pve-container@<ID>`, die letzten Kernel-Meldungen und am Ende ein Fazit mit den
+konkreten nächsten Schritten. Andere Container-ID als Argument:
+`… diagnose.sh 131`.
+
+### Die drei echten Ursachen
+
+**1. Proxmox VE älter als 9** (bei ARM-Boards und älteren Installationen üblich):
+Debian 13 bringt systemd 257, das kann erst Proxmox VE 9 starten. Auf PVE 8 und
+älter endet der Start genau mit `sync_wait: 34 … Failed to spawn`. Der Installer
+prüft `pveversion` seit dieser Version selbst und nimmt dann **automatisch
+Debian 12** – die App ist identisch. Manuell erzwingen:
+
+```bash
+pct destroy 130 && DEBIAN_MAJOR=12 bash -c "$(curl -fsSL …/install.sh)"
+```
+
+**2. Storage kann keine Container-Disks** (z. B. USB-Platte mit NTFS/exFAT,
+CIFS-Freigabe): Container brauchen `chown`, `mknod` und xattrs. `diagnose.sh`
+zeigt das Dateisystem der Wurzel-Disk. Lösung: auf `local-btrfs`, `local-lvm`
+oder `local-zfs` installieren (der Installer fragt den Storage ab).
+
+**3. AppArmor/User-Namespaces fehlen** (typisch ARM-Boards): dann
+`APPARMOR_UNCONFINED=1` bzw. `PRIVILEGED=1` beim Bauen setzen.
+
+### WARN: Systemd 257 detected
+
+Kommt zusätzlich
 
 ```
 WARN: Systemd 257 detected. You may need to enable nesting.
 ```
 
-Debian 13 bringt systemd 257, das in Proxmox das Container-Feature `nesting`
-braucht. Der Installer setzt `nesting=1` deshalb seit dieser Version **standardmäßig**.
-Kommt die Warnung trotzdem, wurde mit `FEATURES=` (leer) gebaut.
+fehlt das Container-Feature `nesting`. Es ist seit dieser Version **Standard**;
+nur mit `FEATURES=` (leer) wird es abgeschaltet.
 
 Reparieren – ein Versuch pro Zeile, der Container wird dabei neu gebaut:
 
@@ -135,6 +169,7 @@ Weitere Stellschrauben:
 | Variable / Option | Wirkung |
 | --- | --- |
 | `FEATURES` | Standard `nesting=1` (systemd 257); `FEATURES=` leer schaltet es ab, `FEATURES=keyctl=1` ist eine Alternative |
+| `DEBIAN_MAJOR` | `13` – wird bei Proxmox VE < 9 automatisch auf `12` gestellt |
 | `PRIVILEGED=1` bzw. `--privileged` | Container ohne User-Namespace – wenn der Host keine User-Namespaces kann |
 | `APPARMOR_UNCONFINED=1` bzw. `--no-apparmor` | schreibt `lxc.apparmor.profile: unconfined` in die Container-Config |
 | `STORAGE=<Name>` | Disk-Storage fest vorgeben (wird geprüft, sonst Liste der vorhandenen) |
@@ -159,28 +194,31 @@ bash deploy/proxmox-create-lxc.sh --diagnose 130
 
 ### Wenn es auch privilegiert nicht startet
 
-Dann liegt es am Host, nicht am Installer. Diese vier Befehle zeigen die Ursache:
+Dann liegt es am Host, nicht am Installer. `diagnose.sh` (oben) sammelt alles
+Nötige. Manuell sind das diese Befehle:
 
 ```bash
-uname -r                                  # Kernel – bei Proxmox VE 9: 7.x
-pveversion -v                              # echtet Proxmox? Community-ARM-Build?
-journalctl -u pve-container@130 -n 50      # LXC-Fehler im Klartext
+uname -r                                  # Kernel
+pveversion -v                              # welche Proxmox-Version genau?
+journalctl -u pve-container@130 -n 80      # LXC-Fehler im Klartext
 dmesg | tail -30                           # Kernel-/AppArmor-Meldungen
 ```
 
 Typische Befunde:
 
-- **`pveversion` schlägt fehl oder meldet einen sehr alten Stand** → das ist kein
-  vollständiges Proxmox VE (z. B. Proxmox auf einem ARM-Board). Dort fehlen oft
-  AppArmor-Profile und LXC-Hooks; Container starten dann unabhängig von der App nicht.
+- **`pveversion` meldet 8.x oder älter** → Debian 13 kann dort nicht starten;
+  `DEBIAN_MAJOR=12` verwenden (macht der Installer inzwischen selbst).
+- **`pveversion` schlägt fehl** → das ist kein vollständiges Proxmox VE (z. B.
+  Proxmox auf einem ARM-Board). Dort fehlen oft AppArmor-Profile und LXC-Hooks;
+  Container starten dann unabhängig von der App nicht.
 - **`apparmor` nicht aktiv** (`aa-status`) → AppArmor im Host aktivieren oder
   `APPARMOR_UNCONFINED=1` beim Bauen setzen.
-- **Storage liefert Fehler** in `journalctl` (`btrfs`, `quota`, `subvol`) →
-  anderen Storage verwenden, z. B. `STORAGE=local-btrfs` oder `STORAGE=<Name>`.
+- **Wurzel-Disk auf `ntfs`/`exfat`/`cifs`** → anderer Storage nötig
+  (`local-btrfs`, `local-lvm`, `local-zfs`).
 
 Wenn LXC auf dem Host grundsätzlich nicht funktioniert, läuft die App genauso gut
-**ohne Container**: eine Debian-13-VM (oder einen Debian-13-Host) anlegen und dort
-im entpackten Repository
+**ohne Container**: eine Debian-VM (13 oder 12) anlegen und dort im entpackten
+Repository
 
 ```bash
 bash deploy/install-in-lxc.sh
@@ -235,6 +273,7 @@ Der Container braucht **512 MB RAM, 1 vCPU, 4 GB Disk**; die App selbst hat
 | Datei | Zweck |
 | --- | --- |
 | `install.sh` | Ein-Befehl-Installer für den Proxmox-Host (dieses Repository) |
+| `diagnose.sh` | liest nur: Host, Proxmox-Version, Storages, Container-Config, Journal, Fazit |
 
 Der eigentliche Code, die Tests und die ausführliche Anleitung liegen im
 privaten Repository `acdcnow/family-home` (dort: `deploy/README.md`).
