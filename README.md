@@ -7,11 +7,17 @@ LXC-Container mit allem, was sie braucht:
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/install.sh)"
 ```
 
-Das Skript fragt Container-ID und Netzwerk ab, holt die App aus dem (privaten)
-Quell-Repository `acdcnow/family-home`, legt einen **Debian-13-Container** an und
-installiert **Node.js in der neuesten LTS-Version**, Dienstbenutzer, Datenordner,
-selbstsigniertes Zertifikat und einen `systemd`-Dienst mit Autostart und
-Healthcheck. Am Ende steht die Adresse im Heimnetz.
+Das Skript fragt Container-ID, **Storage für die Disk** und Netzwerk ab, holt die
+App aus dem (privaten) Quell-Repository `acdcnow/family-home`, legt einen
+**Debian-13-Container** an und installiert **Node.js in der neuesten LTS-Version**,
+Dienstbenutzer, Datenordner, selbstsigniertes Zertifikat und einen
+`systemd`-Dienst mit Autostart und Healthcheck. Am Ende steht die Adresse im
+Heimnetz.
+
+Bei der Storage-Frage stehen alle aktiven Storages mit Typ und freiem Platz zur
+Auswahl – z. B. `local-btrfs (btrfs, 199 GiB frei)`, `local-lvm (lvmthin, …)`,
+`AddedDrive (dir, …)`. Der erste Eintrag ist vorbelegt; über *Anderen
+Storage-Namen eingeben* geht auch ein Name, der nicht in der Liste steht.
 
 ## Token
 
@@ -51,6 +57,9 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-inst
 # ohne jede Rückfrage (Container-ID automatisch, DHCP, Standardgröße)
 … install.sh --defaults
 
+# nur prüfen, ob der Host Container starten kann (ohne Token, ohne Download)
+… install.sh --probe
+
 # nur zeigen, was passieren würde
 … install.sh --dry-run
 
@@ -65,14 +74,19 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-inst
 ```
 
 Umgebungsvariablen (statt Rückfragen): `CTID`, `CT_HOSTNAME`, `IP_CIDR`
-(`dhcp` oder z. B. `192.168.1.50/24`), `GATEWAY`, `STORAGE`, `CT_MEMORY`,
-`CT_CORES`, `CT_DISK`, `HTTPS_PORT`, `HTTP_PORT`, `NODE_VERSION`,
-`DEBIAN_MAJOR`, `BRIDGE`.
+(`dhcp` oder z. B. `192.168.1.50/24`), `GATEWAY`, `STORAGE`, `TEMPLATE_STORAGE`,
+`CT_MEMORY`, `CT_CORES`, `CT_DISK`, `HTTPS_PORT`, `HTTP_PORT`, `NODE_VERSION`,
+`DEBIAN_MAJOR`, `BRIDGE`, `PRIVILEGED=1`, `APPARMOR_UNCONFINED=1`, `FEATURES`,
+`SWAP`.
 
 ```bash
 # Beispiel: feste IP, mehr RAM, Port 8443
 CTID=131 IP_CIDR=192.168.1.51/24 GATEWAY=192.168.1.1 CT_MEMORY=1024 HTTPS_PORT=8443 \
   bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/install.sh)"
+
+# Beispiel: Disk fix auf den btrfs-Pool, ohne Rückfragen
+STORAGE=local-btrfs \
+  bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/install.sh)" --defaults
 ```
 
 ## Wenn der Container nicht startet
@@ -87,26 +101,48 @@ startup for container '130' failed
 
 heißen: der Container ist angelegt, aber das **Hostsystem** konnte ihn nicht
 starten – nicht die App. Der Installer erkennt das, bricht kontrolliert ab und
-druckt automatisch `pct config`, den Dienststatus, das Journal und die letzten
-Kernel-Meldungen, damit die Ursache sichtbar wird.
+druckt automatisch `pct config`, den Dienststatus, das Journal, die letzten
+Kernel-Meldungen – und, wenn ein bekanntes Muster im Journal steht, die passende
+Ursache samt Fix.
 
-Häufigste Ursache: User-Namespaces/AppArmor auf dem Host (typisch bei ARM-Boards
-oder Proxmox-Installationen ohne AppArmor). Dann neu bauen – ein Versuch pro Zeile:
+**Der häufigste Fall bei Debian 13:**
+
+```
+WARN: Systemd 257 detected. You may need to enable nesting.
+```
+
+Debian 13 bringt systemd 257, das in Proxmox das Container-Feature `nesting`
+braucht. Der Installer setzt `nesting=1` deshalb seit dieser Version **standardmäßig**.
+Kommt die Warnung trotzdem, wurde mit `FEATURES=` (leer) gebaut.
+
+Reparieren – ein Versuch pro Zeile, der Container wird dabei neu gebaut:
 
 ```bash
-pct destroy 130 && PRIVILEGED=1 bash -c "$(curl -fsSL …/install.sh)"
-pct destroy 130 && bash -c "$(curl -fsSL …/install.sh)"     # noch einmal, oft reicht das
+pct destroy 130 && bash -c "$(curl -fsSL …/install.sh)"                     # nesting ist Standard
+pct destroy 130 && PRIVILEGED=1 bash -c "$(curl -fsSL …/install.sh)"        # ohne User-Namespace
+pct destroy 130 && APPARMOR_UNCONFINED=1 bash -c "$(curl -fsSL …/install.sh)"  # ohne AppArmor-Profil
 ```
 
 Weitere Stellschrauben:
 
 | Variable / Option | Wirkung |
 | --- | --- |
-| `PRIVILEGED=1` bzw. `--privileged` | Container ohne User-Namespace – behebt viele Startprobleme |
-| `FEATURES=` (leer) | ohne `nesting` (Standard seit dieser Version; nur für Docker im Container nötig) |
-| `FEATURES=keyctl=1` | Alternative Feature-Kombination |
+| `FEATURES` | Standard `nesting=1` (systemd 257); `FEATURES=` leer schaltet es ab, `FEATURES=keyctl=1` ist eine Alternative |
+| `PRIVILEGED=1` bzw. `--privileged` | Container ohne User-Namespace – wenn der Host keine User-Namespaces kann |
+| `APPARMOR_UNCONFINED=1` bzw. `--no-apparmor` | schreibt `lxc.apparmor.profile: unconfined` in die Container-Config |
+| `STORAGE=<Name>` | Disk-Storage fest vorgeben (z. B. `local-btrfs`) |
 | `SWAP=<MB>` | eigenes Swap-Limit setzen (Standard: Proxmox-Vorgabe) |
 | `pvesm status`, `df -h` | Storage aktiv? Platz vorhanden? |
+
+Erst prüfen, dann bauen:
+
+```bash
+bash -c "$(curl -fsSL …/install.sh)" --probe
+```
+
+`--probe` braucht **keinen Token**: es zeigt Kernel, Proxmox-Version,
+AppArmor-Status, User-Namespaces, LXC-Version, Architektur und alle Storages samt
+Inhaltstypen – und ein Fazit, ob der Host Container starten kann.
 
 Diagnose nachträglich (auf dem Host, im entpackten Repository):
 
@@ -131,9 +167,9 @@ Typische Befunde:
   vollständiges Proxmox VE (z. B. Proxmox auf einem ARM-Board). Dort fehlen oft
   AppArmor-Profile und LXC-Hooks; Container starten dann unabhängig von der App nicht.
 - **`apparmor` nicht aktiv** (`aa-status`) → AppArmor im Host aktivieren oder
-  Container privilegiert bauen (`PRIVILEGED=1`).
+  `APPARMOR_UNCONFINED=1` beim Bauen setzen.
 - **Storage liefert Fehler** in `journalctl` (`btrfs`, `quota`, `subvol`) →
-  anderen Storage verwenden: `CT_STORAGE=local-lvm` oder `CT_STORAGE=<Name>`.
+  anderen Storage verwenden, z. B. `STORAGE=local-btrfs` oder `STORAGE=<Name>`.
 
 Wenn LXC auf dem Host grundsätzlich nicht funktioniert, läuft die App genauso gut
 **ohne Container**: eine Debian-13-VM (oder einen Debian-13-Host) anlegen und dort

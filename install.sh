@@ -44,13 +44,17 @@ NODE_VERSION="${NODE_VERSION:-lts}"
 DEBIAN_MAJOR="${DEBIAN_MAJOR:-13}"
 UNPRIVILEGED="${UNPRIVILEGED:-1}"
 [[ "${PRIVILEGED:-0}" == "1" ]] && UNPRIVILEGED=0
-FEATURES="${FEATURES-}"
+# Debian 13 hat systemd 257 – das braucht in Proxmox "nesting".
+# FEATURES= (leer) schaltet es ab.
+FEATURES="${FEATURES-nesting=1}"
 SWAP="${SWAP:-}"
+APPARMOR_UNCONFINED="${APPARMOR_UNCONFINED:-0}"
 
 TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 ASSUME_DEFAULTS=0
 DRY_RUN=0
 UPDATE_ONLY=0
+PROBE_ONLY=0
 ADVANCED=0
 
 # Erlaubt "bash -c \"$(curl …)\" --update": dort landet die Option in $0.
@@ -67,6 +71,62 @@ info() { printf '  %s\n' "$*"; }
 warn() { printf '\033[1;33m  %s\033[0m\n' "$*"; }
 die() { printf '\n\033[1;31m!! %s\033[0m\n' "$*" >&2; exit 1; }
 
+# Prüft den Host selbst – ohne Token, ohne Download. Zeigt, ob der Host
+# Container starten kann und welche Storages nutzbar sind.
+probe_host() {
+  local ok=1 apparmor userns
+  printf '\n\033[1;36m== Host-Prüfung: Kann dieser Host Container starten?\033[0m\n'
+  printf '  %-20s %s\n' "Kernel" "$(uname -r 2>/dev/null || echo unbekannt)"
+  if command -v pveversion >/dev/null 2>&1; then
+    printf '  %-20s %s\n' "Proxmox" "$(pveversion 2>/dev/null | head -n1 || true)"
+  else
+    printf '  %-20s %s\n' "Proxmox" "pveversion fehlt – kein vollständiges Proxmox VE"
+    ok=0
+  fi
+
+  apparmor="unbekannt"
+  if [[ -r /sys/module/apparmor/parameters/enabled ]]; then
+    apparmor="$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || echo unbekannt)"
+  fi
+  printf '  %-20s %s\n' "AppArmor aktiv" "$apparmor"
+
+  userns="unbekannt"
+  if [[ -r /proc/sys/user/max_user_namespaces ]]; then
+    userns="$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo unbekannt)"
+  fi
+  printf '  %-20s %s\n' "User-Namespaces" "$userns"
+  printf '  %-20s %s\n' "LXC-Version" "$(lxc-start --version 2>/dev/null || echo unbekannt)"
+  printf '  %-20s %s\n' "Architektur" "$(dpkg --print-architecture 2>/dev/null || uname -m)"
+
+  if command -v pvesm >/dev/null 2>&1; then
+    printf '\n== Storages (Disk = rootdir, Template = vztmpl)\n'
+    pvesm status 2>&1 | sed 's/^/  /' || true
+    pvesm status -content rootdir 2>/dev/null | sed 's/^/  rootdir: /' || true
+  fi
+
+  if [[ "$apparmor" == "N" ]]; then
+    ok=0
+    warn "AppArmor ist AUS -> mit APPARMOR_UNCONFINED=1 installieren."
+  fi
+  if [[ "$userns" =~ ^[0-9]+$ && "$userns" -eq 0 ]]; then
+    ok=0
+    warn "User-Namespaces sind gesperrt -> mit PRIVILEGED=1 installieren."
+  fi
+
+  printf '\n'
+  if [[ "$ok" == "1" ]]; then
+    printf '\033[1;32mFazit: Host sieht verwendbar aus.\033[0m\n'
+    printf '  Startet ein Container trotzdem nicht, in dieser Reihenfolge versuchen:\n'
+    printf '   1) FEATURES=nesting=1     (Debian 13 hat systemd 257 – ist Standard)\n'
+    printf '   2) APPARMOR_UNCONFINED=1  (schaltet das Container-Profil ab)\n'
+    printf '   3) apt update && apt dist-upgrade   (veraltete lxc-pve-Version)\n'
+  else
+    printf '\033[1;31mFazit: Dieser Host kann Container voraussichtlich nicht starten.\033[0m\n'
+    printf '  Ohne Container: Debian-13-VM anlegen und dort installieren.\n'
+  fi
+  return 0
+}
+
 usage() {
   cat <<'TEXT'
 Familienplan – Ein-Befehl-Installation für Proxmox VE
@@ -77,7 +137,9 @@ Optionen:
   --defaults, -y      keine Rückfragen (CTID automatisch, DHCP, Standardgröße)
   --dry-run           nur zeigen, was passieren würde – ohne Änderungen
   --update            Code im bestehenden Container erneuern, Daten bleiben
+  --probe             nur prüfen, ob der Host Container starten kann (ohne Token)
   --privileged        Container privilegiert anlegen (wenn der Start scheitert)
+  --no-apparmor       AppArmor-Profil des Containers abschalten (APPARMOR_UNCONFINED=1)
   --token <PAT>       GitHub-Token (sonst $GH_TOKEN, $GITHUB_TOKEN oder Abfrage)
   --repo <owner/name> anderes Quell-Repository
   --ref <branch>      anderer Zweig (Standard: main)
@@ -85,8 +147,8 @@ Optionen:
 
 Umgebung: CTID, CT_HOSTNAME, IP_CIDR (dhcp oder CIDR), GATEWAY, STORAGE,
   TEMPLATE_STORAGE, BRIDGE, CT_MEMORY, CT_CORES, CT_DISK, HTTPS_PORT,
-  HTTP_PORT, NODE_VERSION, DEBIAN_MAJOR, PRIVILEGED=1, FEATURES=<leer|keyctl=1|
-  nesting=1>, SWAP=<MB>
+  HTTP_PORT, NODE_VERSION, DEBIAN_MAJOR, PRIVILEGED=1, APPARMOR_UNCONFINED=1,
+  FEATURES=<nesting=1 (Standard)|leer|keyctl=1>, SWAP=<MB>
 TEXT
 }
 
@@ -95,7 +157,9 @@ while [[ $# -gt 0 ]]; do
     --defaults|-y|--yes) ASSUME_DEFAULTS=1 ;;
     --dry-run|--dry) DRY_RUN=1 ;;
     --update) UPDATE_ONLY=1 ;;
+    --probe|--check) PROBE_ONLY=1 ;;
     --privileged) UNPRIVILEGED=0 ;;
+    --no-apparmor) APPARMOR_UNCONFINED=1 ;;
     --token) TOKEN="${2:-}"; shift ;;
     --token=*) TOKEN="${1#*=}" ;;
     --repo) APP_REPO="${2:-}"; shift ;;
@@ -107,6 +171,11 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+
+if [[ "$PROBE_ONLY" -eq 1 ]]; then
+  probe_host
+  exit 0
+fi
 
 # ------------------------------------------------------------- Grundprüfung ---
 # FH_ALLOW_NONROOT=1 ist nur für die Stub-Tests (tools/installer-check.mjs) gedacht.
@@ -183,6 +252,57 @@ free_ctid() {
 
 first_storage() { # $1 content-type
   pvesm status -content "$1" 2>/dev/null | awk 'NR>1 && $3=="active" {print $1; exit}'
+}
+
+# Aktive Storages für einen Inhaltstyp: "name<TAB>typ<TAB>frei-GiB".
+list_storages() {
+  pvesm status -content "$1" 2>/dev/null \
+    | awk 'NR>1 && $3=="active" { if ($6 ~ /^[0-9]+$/) printf "%s\t%s\t%.0f\n", $1, $2, $6/1048576; else printf "%s\t%s\t?\n", $1, $2 }'
+}
+
+# Füllt STORAGE_TAGS/STORAGE_LABELS mit den aktiven Storages; STORAGE_FIRST = erster.
+storage_choices() {
+  STORAGE_TAGS=(); STORAGE_LABELS=(); STORAGE_FIRST=""
+  local name type free
+  while IFS=$'\t' read -r name type free; do
+    [[ -n "$name" ]] || continue
+    STORAGE_TAGS+=("$name")
+    STORAGE_LABELS+=("$name ($type, $free GiB frei)")
+    [[ -n "$STORAGE_FIRST" ]] || STORAGE_FIRST="$name"
+  done < <(list_storages "${1:-rootdir}")
+}
+
+# Fragt den Storage für die Container-Disk ab (Menü der aktiven rootdir-Storages).
+ask_storage() {
+  local i chosen
+  storage_choices rootdir
+  if [[ ${#STORAGE_TAGS[@]} -eq 0 ]]; then
+    warn "Kein Storage mit Inhalt \"rootdir\" gefunden."
+    warn "Datacenter -> Storage -> gewünschten Storage bearbeiten -> Inhalt \"Disk image\" aktivieren."
+    chosen="$(ask_input "Storage-Name für die Container-Disk" "${STORAGE:-local-btrfs}")" || die "Abgebrochen."
+    STORAGE="${chosen:-${STORAGE:-local-btrfs}}"
+    return 0
+  fi
+
+  local def="${STORAGE:-$STORAGE_FIRST}"
+  local found=0
+  for t in "${STORAGE_TAGS[@]}"; do
+    [[ "$t" == "$def" ]] && { found=1; break; }
+  done
+  [[ "$found" == "1" ]] || def="$STORAGE_FIRST"
+
+  local args=()
+  for i in "${!STORAGE_TAGS[@]}"; do
+    args+=("${STORAGE_TAGS[$i]}" "${STORAGE_LABELS[$i]}")
+  done
+  args+=(manual "Anderen Storage-Namen eingeben")
+
+  chosen="$(ask_menu "Storage für die Container-Disk" "$def" "${args[@]}")" || die "Abgebrochen."
+  if [[ "$chosen" == "manual" ]]; then
+    chosen="$(ask_input "Storage-Name für die Disk" "$def")" || die "Abgebrochen."
+  fi
+  STORAGE="${chosen:-$def}"
+  info "Disk-Storage:   $STORAGE"
 }
 
 find_ctid_by_hostname() {
@@ -339,6 +459,8 @@ if [[ "$UPDATE_ONLY" -eq 0 && "$ASSUME_DEFAULTS" -eq 0 && "$DRY_RUN" -eq 0 ]]; t
   ctid_in="$(ask_input "Container-ID" "$TARGET_CTID")" || die "Abgebrochen."
   TARGET_CTID="${ctid_in:-$TARGET_CTID}"
 
+  ask_storage
+
   network="$(ask_menu "Netzwerk für Container $TARGET_CTID" "dhcp" \
     dhcp "DHCP – IP wird nach dem Start automatisch erkannt" \
     static "Feste IP-Adresse eingeben")" || die "Abgebrochen."
@@ -354,8 +476,6 @@ if [[ "$UPDATE_ONLY" -eq 0 && "$ASSUME_DEFAULTS" -eq 0 && "$DRY_RUN" -eq 0 ]]; t
   if [[ "$ADVANCED" -eq 1 ]]; then
     host_in="$(ask_input "Hostname" "$CT_HOSTNAME")" || die "Abgebrochen."
     CT_HOSTNAME="${host_in:-$CT_HOSTNAME}"
-    stor_in="$(ask_input "Storage für die Disk" "$STORAGE")" || die "Abgebrochen."
-    STORAGE="${stor_in:-$STORAGE}"
     mem_in="$(ask_input "RAM in MB" "$CT_MEMORY")" || die "Abgebrochen."
     CT_MEMORY="${mem_in:-$CT_MEMORY}"
     cores_in="$(ask_input "CPU-Kerne" "$CT_CORES")" || die "Abgebrochen."
@@ -389,6 +509,11 @@ if [[ "$UNPRIVILEGED" == "1" ]]; then
   info "Container-Typ:  unprivilegiert (empfohlen)"
 else
   info "Container-Typ:  privilegiert (PRIVILEGED=1)"
+fi
+if [[ "$APPARMOR_UNCONFINED" == "1" ]]; then
+  info "Features:       ${FEATURES:-keine}, AppArmor unconfined"
+else
+  info "Features:       ${FEATURES:-keine}"
 fi
 info "Ports:          ${HTTPS_PORT} HTTPS, ${HTTP_PORT} HTTP"
 info "Node.js:        $NODE_VERSION"
@@ -431,6 +556,7 @@ NODE_VERSION="$NODE_VERSION" \
 DEBIAN_MAJOR="$DEBIAN_MAJOR" \
 UNPRIVILEGED="$UNPRIVILEGED" \
 FEATURES="$FEATURES" \
+APPARMOR_UNCONFINED="$APPARMOR_UNCONFINED" \
 SWAP="$SWAP" \
 APP_TARBALL="$TARBALL" \
 bash "$SRC/deploy/proxmox-create-lxc.sh"
