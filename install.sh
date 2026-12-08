@@ -206,18 +206,87 @@ get_token() {
   printf '%s' "$t"
 }
 
-download_app() { # → Pfad zum Tarball
-  local out="$WORK_DIR/app.tar.gz"
-  if [[ -n "$TOKEN" ]]; then
-    if ! curl -fsSL --max-time 300 -H "Authorization: Bearer $TOKEN" \
+api_status() { # $1 = Pfad ab api.github.com → HTTP-Status (000 bei Netzfehler)
+  local code
+  code="$(curl -s -o /dev/null --max-time 20 -w '%{http_code}' \
+    -H "Authorization: Bearer $TOKEN" \
+    -H 'Accept: application/vnd.github+json' \
+    "https://api.github.com$1" 2>/dev/null || true)"
+  printf '%s' "${code:-000}"
+}
+
+token_hint() {
+  cat >&2 <<HINT
+
+  So bekommst du einen passenden Token (2 Minuten):
+    1. https://github.com/settings/personal-access-tokens  (Fine-grained tokens)
+    2. "Generate new token" – Name z. B. familienplan-installer
+    3. Repository access:  Only select repositories → $APP_REPO
+    4. Permissions → Repository permissions → "Contents" = Read-only
+    5. Generate token, dann den Wert (beginnt mit github_pat_) hier einfügen
+
+  Vorhandenen Token reparieren: in derselben Liste den Token anklicken →
+  Repository access bzw. Contents ergänzen → "Save". Der Wert bleibt derselbe.
+  Alternativ: GH_TOKEN=<token> vor den Befehl setzen.
+HINT
+}
+
+# Prüft VOR dem Download, ob der Token das Repository überhaupt sieht.
+preflight_access() {
+  say "Zugriff auf $APP_REPO prüfen"
+  local code
+  code="$(api_status "/repos/$APP_REPO")"
+  case "$code" in
+    200)
+      local exp
+      exp="$(curl -s -o /dev/null -D - --max-time 20 \
+        -H "Authorization: Bearer $TOKEN" \
         -H 'Accept: application/vnd.github+json' \
-        -o "$out" "https://api.github.com/repos/$APP_REPO/tarball/$APP_REF"; then
-      die "Download aus $APP_REPO fehlgeschlagen – Token gültig? Repository-Name und Zweig richtig?"
+        https://api.github.com/user 2>/dev/null \
+        | awk -F': ' 'tolower($1)=="github-authentication-token-expiration" {print $2}' \
+        | tr -d '\r' || true)"
+      info "Token passt (endet auf …${TOKEN: -4}${exp:+, gültig bis $exp})"
+      ;;
+    401)
+      printf '\n\033[1;31m!! Der GitHub-Token ist ungültig oder abgelaufen.\033[0m\n' >&2
+      token_hint
+      exit 1
+      ;;
+    404)
+      printf '\n\033[1;31m!! Der GitHub-Token hat keinen Zugriff auf %s.\033[0m\n' "$APP_REPO" >&2
+      printf '   GitHub antwortet absichtlich mit 404, wenn ein Fine-grained Token\n' >&2
+      printf '   das Repository nicht umfasst (oder der Name falsch ist).\n' >&2
+      token_hint
+      exit 1
+      ;;
+    403)
+      printf '\n\033[1;31m!! GitHub verweigert den Zugriff (403) – meist ein Rate-Limit.\033[0m\n' >&2
+      printf '   Kurz warten oder einen anderen Token verwenden.\n' >&2
+      exit 1
+      ;;
+    000) die "api.github.com ist von diesem Host nicht erreichbar – Internet/DNS prüfen." ;;
+    *)   die "GitHub antwortet mit HTTP $code – Token und Repository-Name prüfen." ;;
+  esac
+}
+
+download_app() { # → Pfad zum Tarball
+  local out="$WORK_DIR/app.tar.gz" code
+  if [[ -n "$TOKEN" ]]; then
+    code="$(curl -sS -L --max-time 300 -o "$out" -w '%{http_code}' \
+      -H "Authorization: Bearer $TOKEN" \
+      -H 'Accept: application/vnd.github+json' \
+      "https://api.github.com/repos/$APP_REPO/tarball/$APP_REF" 2>/dev/null || true)"
+    if [[ "$code" != "200" || ! -s "$out" ]]; then
+      printf '\n\033[1;31m!! Download aus %s fehlgeschlagen (HTTP %s).\033[0m\n' "$APP_REPO" "${code:-000}" >&2
+      token_hint
+      exit 1
     fi
   else
     if ! curl -fsSL --max-time 300 -o "$out" \
         "https://github.com/$APP_REPO/archive/refs/heads/$APP_REF.tar.gz"; then
-      die "$APP_REPO ist privat (oder offline) – bitte einen GitHub-Token angeben: GH_TOKEN=… oder Abfrage."
+      printf '\n\033[1;31m!! %s ist privat (oder offline) – ohne Token geht es nicht.\033[0m\n' "$APP_REPO" >&2
+      token_hint
+      exit 1
     fi
   fi
   printf '%s' "$out"
@@ -237,6 +306,7 @@ TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-$(first_storage vztmpl)}"
 TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-local}"
 
 TOKEN="$(get_token)" || die "Ohne Token lässt sich das private Repository nicht laden."
+[[ "$DRY_RUN" -eq 1 ]] || preflight_access
 
 # -------------------------------------------------------------- Rückfragen ---
 if [[ "$UPDATE_ONLY" -eq 0 && "$ASSUME_DEFAULTS" -eq 0 && "$DRY_RUN" -eq 0 ]]; then

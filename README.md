@@ -16,14 +16,29 @@ Healthcheck. Am Ende steht die Adresse im Heimnetz.
 ## Token
 
 Der Quellcode liegt in einem privaten Repository, deshalb braucht der Download
-einmalig ein GitHub-Token:
+einmalig ein GitHub-Token. Das Skript fragt ihn ab (Eingabe bleibt unsichtbar),
+prüft **vor** dem Download den Zugriff und speichert ihn nicht.
 
-GitHub → *Settings → Developer settings → Personal access tokens →
-**Fine-grained tokens** → Generate new token*: Repository-Zugriff nur
-`family-home`, Berechtigung **Contents: Read-only**, Gültigkeit z. B. 90 Tage.
+**So bekommst du ihn:**
 
-Das Skript fragt den Token ab (Eingabe bleibt unsichtbar) und speichert ihn
-nicht. Alternativ vorab setzen:
+1. https://github.com/settings/personal-access-tokens öffnen →
+   *Fine-grained tokens* → **Generate new token**
+2. Name z. B. `familienplan-installer`, Gültigkeit z. B. 90 Tage
+3. **Repository access** → *Only select repositories* → `acdcnow/family-home`
+4. **Permissions → Repository permissions → Contents: Read-only**
+   (sonst nichts nötig)
+5. *Generate token* → Wert kopieren (beginnt mit `github_pat_`)
+
+**Schon vorhandenen Token reparieren** (Wert bleibt gleich): in derselben Liste
+auf den Token klicken, unter *Repository access* das Repository ergänzen bzw.
+*Contents* auf *Read-only* stellen, **Save**.
+
+> **404 beim Download?** Fine-grained Tokens antworten für Repositories, die sie
+> nicht umfassen, absichtlich mit `404` (nicht mit `403`). Der Installer sagt das
+> jetzt vor dem Download an, samt Hinweis, was fehlt. `401` heißt: Token
+> ungültig oder abgelaufen.
+
+Alternativ vorab setzen (z. B. in einem Skript):
 
 ```bash
 export GH_TOKEN=<token>
@@ -93,7 +108,8 @@ Der Container braucht **512 MB RAM, 1 vCPU, 4 GB Disk**; die App selbst hat
 
 | Symptom | Ursache / Lösung |
 | --- | --- |
-| `curl: (22) … 404` oder „Download fehlgeschlagen" | Token fehlt/abgelaufen oder ohne Zugriff auf das Repository |
+| „Der GitHub-Token hat keinen Zugriff auf …" (404) | Fine-grained Token umfasst das Repository nicht → *Repository access* bzw. *Contents: Read-only* ergänzen |
+| „Der GitHub-Token ist ungültig oder abgelaufen" (401) | neuen Token erzeugen |
 | `pct create … storage 'local-lvm' does not exist` | `STORAGE=<name>` setzen (`pvesm status` zeigt die Namen) |
 | Container bekommt keine DHCP-Adresse | im Router nachsehen oder `IP_CIDR=192.168.x.y/24 GATEWAY=…` setzen |
 | `debian-13-standard` nicht gefunden | `pveam update`; ältere Hosts: `DEBIAN_MAJOR=12` |
