@@ -114,6 +114,38 @@ Diagnose nachträglich (auf dem Host, im entpackten Repository):
 bash deploy/proxmox-create-lxc.sh --diagnose 130
 ```
 
+### Wenn es auch privilegiert nicht startet
+
+Dann liegt es am Host, nicht am Installer. Diese vier Befehle zeigen die Ursache:
+
+```bash
+uname -r                                  # Kernel – bei Proxmox VE 9: 7.x
+pveversion -v                              # echtet Proxmox? Community-ARM-Build?
+journalctl -u pve-container@130 -n 50      # LXC-Fehler im Klartext
+dmesg | tail -30                           # Kernel-/AppArmor-Meldungen
+```
+
+Typische Befunde:
+
+- **`pveversion` schlägt fehl oder meldet einen sehr alten Stand** → das ist kein
+  vollständiges Proxmox VE (z. B. Proxmox auf einem ARM-Board). Dort fehlen oft
+  AppArmor-Profile und LXC-Hooks; Container starten dann unabhängig von der App nicht.
+- **`apparmor` nicht aktiv** (`aa-status`) → AppArmor im Host aktivieren oder
+  Container privilegiert bauen (`PRIVILEGED=1`).
+- **Storage liefert Fehler** in `journalctl` (`btrfs`, `quota`, `subvol`) →
+  anderen Storage verwenden: `CT_STORAGE=local-lvm` oder `CT_STORAGE=<Name>`.
+
+Wenn LXC auf dem Host grundsätzlich nicht funktioniert, läuft die App genauso gut
+**ohne Container**: eine Debian-13-VM (oder einen Debian-13-Host) anlegen und dort
+im entpackten Repository
+
+```bash
+bash deploy/install-in-lxc.sh
+```
+
+ausführen – das Skript installiert Node.js, Dienstbenutzer, Zertifikate und den
+systemd-Dienst; der Name kommt nur vom Container, nicht vom Skript.
+
 ## Was danach zu tun ist
 
 1. **Startpasswort ändern** – Konten `markus`, `babsi` (Admin), `julia`, `manuel`
