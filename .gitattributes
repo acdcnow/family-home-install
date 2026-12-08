@@ -1,0 +1,2 @@
+# Shell-Skripte brauchen LF – auch wenn sie unter Windows entstehen.
+*.sh text eol=lf

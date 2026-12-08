@@ -1,0 +1,363 @@
+#!/usr/bin/env bash
+# Familienplan – Ein-Befehl-Installation für Proxmox VE.
+#
+# Auf dem Proxmox-Host als root:
+#
+#   bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/install.sh)"
+#
+# Das Skript fragt Container-ID und Netzwerk ab, holt die App direkt aus dem
+# (privaten) Quell-Repository, legt den Debian-13-LXC an und installiert
+# Node.js, Dienst, Zertifikat und Autostart im Container.
+#
+# Optionen:
+#   --defaults, -y      keine Rückfragen (CTID automatisch, DHCP, Standardgröße)
+#   --dry-run           nur zeigen, was passieren würde – ohne Änderungen
+#   --update            Code im bestehenden Container erneuern, Daten bleiben
+#   --token <PAT>       GitHub-Token (sonst $GH_TOKEN, $GITHUB_TOKEN oder Abfrage)
+#   --repo <owner/name> anderes Quell-Repository
+#   --ref <branch>      anderer Zweig (Standard: main)
+#   --help
+#
+# Alles ist auch per Umgebungsvariable steuerbar:
+#   CTID=131 CT_HOSTNAME=familienplan IP_CIDR=192.168.1.51/24 GATEWAY=192.168.1.1 \
+#   STORAGE=local-lvm CT_MEMORY=512 CT_CORES=1 CT_DISK=4 HTTPS_PORT=443 \
+#   NODE_VERSION=lts bash -c "$(curl -fsSL …/install.sh)"
+set -euo pipefail
+
+APP_REPO="${APP_REPO:-acdcnow/family-home}"
+APP_REF="${APP_REF:-main}"
+SCRIPT_URL="${SCRIPT_URL:-https://raw.githubusercontent.com/acdcnow/family-home-install/main/install.sh}"
+
+CTID="${CTID:-}"
+CT_HOSTNAME="${CT_HOSTNAME:-familienplan}"
+IP_CIDR="${IP_CIDR:-dhcp}"
+GATEWAY="${GATEWAY:-192.168.1.1}"
+STORAGE="${STORAGE:-}"
+TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-}"
+BRIDGE="${BRIDGE:-vmbr0}"
+CT_MEMORY="${CT_MEMORY:-512}"
+CT_CORES="${CT_CORES:-1}"
+CT_DISK="${CT_DISK:-4}"
+HTTPS_PORT="${HTTPS_PORT:-443}"
+HTTP_PORT="${HTTP_PORT:-80}"
+NODE_VERSION="${NODE_VERSION:-lts}"
+DEBIAN_MAJOR="${DEBIAN_MAJOR:-13}"
+
+TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+ASSUME_DEFAULTS=0
+DRY_RUN=0
+UPDATE_ONLY=0
+ADVANCED=0
+
+# Erlaubt "bash -c \"$(curl …)\" --update": dort landet die Option in $0.
+[[ "${0:-}" == -* ]] && set -- "$0" "$@"
+
+WORK_DIR=""
+# return 0 ist wichtig: ein fehlschlagender Befehl im EXIT-Trap würde den
+# Erfolgs-Status des Skripts auf 1 setzen.
+cleanup() { [[ -n "$WORK_DIR" ]] && rm -rf "$WORK_DIR"; return 0; }
+trap cleanup EXIT
+
+say() { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
+info() { printf '  %s\n' "$*"; }
+warn() { printf '\033[1;33m  %s\033[0m\n' "$*"; }
+die() { printf '\n\033[1;31m!! %s\033[0m\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'TEXT'
+Familienplan – Ein-Befehl-Installation für Proxmox VE
+
+  bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/install.sh)"
+
+Optionen:
+  --defaults, -y      keine Rückfragen (CTID automatisch, DHCP, Standardgröße)
+  --dry-run           nur zeigen, was passieren würde – ohne Änderungen
+  --update            Code im bestehenden Container erneuern, Daten bleiben
+  --token <PAT>       GitHub-Token (sonst $GH_TOKEN, $GITHUB_TOKEN oder Abfrage)
+  --repo <owner/name> anderes Quell-Repository
+  --ref <branch>      anderer Zweig (Standard: main)
+  --help
+TEXT
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --defaults|-y|--yes) ASSUME_DEFAULTS=1 ;;
+    --dry-run|--dry) DRY_RUN=1 ;;
+    --update) UPDATE_ONLY=1 ;;
+    --token) TOKEN="${2:-}"; shift ;;
+    --token=*) TOKEN="${1#*=}" ;;
+    --repo) APP_REPO="${2:-}"; shift ;;
+    --repo=*) APP_REPO="${1#*=}" ;;
+    --ref) APP_REF="${2:-}"; shift ;;
+    --ref=*) APP_REF="${1#*=}" ;;
+    --help|-h) usage; exit 0 ;;
+    *) die "Unbekannte Option: $1 (--help zeigt alle)" ;;
+  esac
+  shift
+done
+
+# ------------------------------------------------------------- Grundprüfung ---
+# FH_ALLOW_NONROOT=1 ist nur für die Stub-Tests (tools/installer-check.mjs) gedacht.
+[[ $EUID -eq 0 || "${FH_ALLOW_NONROOT:-}" == "1" ]] || die "Bitte als root auf dem Proxmox-Host ausführen."
+command -v pct >/dev/null || die "pct fehlt – das Skript läuft nur auf einem Proxmox-VE-Host."
+command -v pveam >/dev/null || die "pveam fehlt – bitte 'pveam' bzw. proxmox-ve prüfen."
+command -v curl >/dev/null || die "curl fehlt – 'apt-get install -y curl' ausführen."
+command -v tar >/dev/null || die "tar fehlt – 'apt-get install -y tar' ausführen."
+
+if ! command -v whiptail >/dev/null; then
+  say "whiptail installieren (für die Dialoge)"
+  apt-get update -qq >/dev/null 2>&1 || true
+  apt-get install -y -qq whiptail >/dev/null 2>&1 || warn "whiptail nicht installierbar – nutze einfache Textabfragen."
+fi
+HAVE_WHIPTAIL=0
+command -v whiptail >/dev/null && HAVE_WHIPTAIL=1
+
+# ------------------------------------------------------------------ Dialoge ---
+wt() { whiptail --backtitle "Familienplan – Proxmox LXC" --title "Familienplan" "$@"; }
+
+ask_input() { # $1 prompt, $2 default
+  local out
+  if [[ "$HAVE_WHIPTAIL" -eq 1 ]]; then
+    out="$(wt --inputbox "$1" 10 62 "$2" 3>&1 1>&2 2>&3)" || return 1
+  else
+    printf '  %s [%s]: ' "$1" "$2" >&2
+    read -r out || return 1
+  fi
+  printf '%s' "${out:-$2}"
+}
+
+ask_menu() { # $1 prompt, $2 default tag, rest: tag label pairs
+  local prompt="$1" def="$2"; shift 2
+  local out
+  if [[ "$HAVE_WHIPTAIL" -eq 1 ]]; then
+    out="$(wt --default-item "$def" --menu "$prompt" 18 70 8 "$@" 3>&1 1>&2 2>&3)" || return 1
+  else
+    printf '  %s\n' "$prompt" >&2
+    printf '    %s\n' "$@" >&2
+    printf '  Auswahl [%s]: ' "$def" >&2
+    read -r out || return 1
+  fi
+  printf '%s' "${out:-$def}"
+}
+
+ask_yesno() { # $1 prompt
+  if [[ "$HAVE_WHIPTAIL" -eq 1 ]]; then
+    wt --yesno "$1" 14 70
+  else
+    local a
+    printf '  %s [J/n]: ' "$1" >&2
+    read -r a || return 1
+    [[ "${a:-j}" =~ ^[JjYy] ]]
+  fi
+}
+
+show_msg() { # $1 text
+  if [[ "$HAVE_WHIPTAIL" -eq 1 ]]; then
+    wt --msgbox "$1" 20 74 || true
+  else
+    printf '\n%s\n' "$1"
+  fi
+}
+
+# ------------------------------------------------------------- Ermittlungen ---
+free_ctid() {
+  local id=130
+  while pct status "$id" >/dev/null 2>&1; do
+    id=$((id + 1))
+    [[ $id -lt 900 ]] || die "Keine freie Container-ID gefunden."
+  done
+  printf '%s' "$id"
+}
+
+first_storage() { # $1 content-type
+  pvesm status -content "$1" 2>/dev/null | awk 'NR>1 && $3=="active" {print $1; exit}'
+}
+
+find_ctid_by_hostname() {
+  local h="$1" f
+  for f in "${PVE_LXC_DIR:-/etc/pve/lxc}"/*.conf; do
+    [[ -f "$f" ]] || continue
+    if grep -Eq "^hostname: *${h}\$" "$f"; then
+      basename "$f" .conf
+      return 0
+    fi
+  done
+  return 1
+}
+
+get_token() {
+  if [[ -n "$TOKEN" ]]; then
+    printf '%s' "$TOKEN"
+    return 0
+  fi
+  if [[ "$ASSUME_DEFAULTS" -eq 1 || "$DRY_RUN" -eq 1 ]]; then
+    printf '%s' ""
+    return 0
+  fi
+  local t
+  if [[ "$HAVE_WHIPTAIL" -eq 1 ]]; then
+    t="$(wt --passwordbox "GitHub-Token für $APP_REPO (nur lesen, wird nicht gespeichert):" 10 70 3>&1 1>&2 2>&3)" || return 1
+  else
+    printf '\n  GitHub-Token für %s (nur lesen, wird nicht gespeichert): ' "$APP_REPO" >&2
+    read -rs t || return 1
+    printf '\n' >&2
+  fi
+  printf '%s' "$t"
+}
+
+download_app() { # → Pfad zum Tarball
+  local out="$WORK_DIR/app.tar.gz"
+  if [[ -n "$TOKEN" ]]; then
+    if ! curl -fsSL --max-time 300 -H "Authorization: Bearer $TOKEN" \
+        -H 'Accept: application/vnd.github+json' \
+        -o "$out" "https://api.github.com/repos/$APP_REPO/tarball/$APP_REF"; then
+      die "Download aus $APP_REPO fehlgeschlagen – Token gültig? Repository-Name und Zweig richtig?"
+    fi
+  else
+    if ! curl -fsSL --max-time 300 -o "$out" \
+        "https://github.com/$APP_REPO/archive/refs/heads/$APP_REF.tar.gz"; then
+      die "$APP_REPO ist privat (oder offline) – bitte einen GitHub-Token angeben: GH_TOKEN=… oder Abfrage."
+    fi
+  fi
+  printf '%s' "$out"
+}
+
+# ------------------------------------------------------------------- Ablauf ---
+if [[ "$UPDATE_ONLY" -eq 1 ]]; then
+  CTID="${CTID:-$(find_ctid_by_hostname "$CT_HOSTNAME" || true)}"
+  [[ -n "$CTID" ]] || die "Kein Container mit Hostname \"$CT_HOSTNAME\" gefunden (CTID=… setzen)."
+  say "Update von Container $CTID ($CT_HOSTNAME)"
+fi
+
+TARGET_CTID="${CTID:-$(free_ctid)}"
+STORAGE="${STORAGE:-$(first_storage rootdir)}"
+STORAGE="${STORAGE:-local-lvm}"
+TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-$(first_storage vztmpl)}"
+TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-local}"
+
+TOKEN="$(get_token)" || die "Ohne Token lässt sich das private Repository nicht laden."
+
+# -------------------------------------------------------------- Rückfragen ---
+if [[ "$UPDATE_ONLY" -eq 0 && "$ASSUME_DEFAULTS" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+  show_msg "Der Familienplan wird als eigener Container installiert.
+
+  Debian $DEBIAN_MAJOR, Node.js (neueste LTS)
+  $CT_MEMORY MB RAM, $CT_CORES vCPU, $CT_DISK GB Disk
+  Startseite danach: https://<IP-Adresse>
+
+  Quelle: $APP_REPO ($APP_REF)"
+
+  MODE="$(ask_menu "Wie soll installiert werden?" "standard" \
+    standard "Standard – nur Container-ID und Netzwerk" \
+    advanced "Erweitert – Speicher, Größe, Ports, Node-Version" \
+    cancel   "Abbrechen")" || die "Abgebrochen."
+  [[ "$MODE" == "cancel" ]] && { echo "Abgebrochen."; exit 0; }
+  [[ "$MODE" == "advanced" ]] && ADVANCED=1
+
+  ctid_in="$(ask_input "Container-ID" "$TARGET_CTID")" || die "Abgebrochen."
+  TARGET_CTID="${ctid_in:-$TARGET_CTID}"
+
+  network="$(ask_menu "Netzwerk für Container $TARGET_CTID" "dhcp" \
+    dhcp "DHCP – IP wird nach dem Start automatisch erkannt" \
+    static "Feste IP-Adresse eingeben")" || die "Abgebrochen."
+  if [[ "$network" == "static" ]]; then
+    ip_in="$(ask_input "IP-Adresse mit Maske (z. B. 192.168.1.50/24)" "192.168.1.50/24")" || die "Abgebrochen."
+    IP_CIDR="${ip_in:-192.168.1.50/24}"
+    gw_in="$(ask_input "Gateway" "192.168.1.1")" || die "Abgebrochen."
+    GATEWAY="${gw_in:-192.168.1.1}"
+  else
+    IP_CIDR="dhcp"
+  fi
+
+  if [[ "$ADVANCED" -eq 1 ]]; then
+    host_in="$(ask_input "Hostname" "$CT_HOSTNAME")" || die "Abgebrochen."
+    CT_HOSTNAME="${host_in:-$CT_HOSTNAME}"
+    stor_in="$(ask_input "Storage für die Disk" "$STORAGE")" || die "Abgebrochen."
+    STORAGE="${stor_in:-$STORAGE}"
+    mem_in="$(ask_input "RAM in MB" "$CT_MEMORY")" || die "Abgebrochen."
+    CT_MEMORY="${mem_in:-$CT_MEMORY}"
+    cores_in="$(ask_input "CPU-Kerne" "$CT_CORES")" || die "Abgebrochen."
+    CT_CORES="${cores_in:-$CT_CORES}"
+    disk_in="$(ask_input "Disk in GB" "$CT_DISK")" || die "Abgebrochen."
+    CT_DISK="${disk_in:-$CT_DISK}"
+    port_in="$(ask_input "HTTPS-Port" "$HTTPS_PORT")" || die "Abgebrochen."
+    HTTPS_PORT="${port_in:-$HTTPS_PORT}"
+    node_in="$(ask_input "Node.js (lts, current oder Nummer)" "$NODE_VERSION")" || die "Abgebrochen."
+    NODE_VERSION="${node_in:-$NODE_VERSION}"
+  fi
+
+  summary="Container $TARGET_CTID \"$CT_HOSTNAME\"
+  Netzwerk:  $([[ "$IP_CIDR" == "dhcp" ]] && echo "DHCP" || echo "$IP_CIDR via $GATEWAY")
+  Disk:      $STORAGE, $CT_DISK GB
+  RAM/CPU:   $CT_MEMORY MB, $CT_CORES vCPU
+  Ports:     $HTTPS_PORT (HTTPS) / $HTTP_PORT (HTTP-Weiterleitung)
+  Quelle:    $APP_REPO @ $APP_REF
+
+Jetzt installieren?"
+  ask_yesno "$summary" || { echo "Abgebrochen."; exit 0; }
+fi
+
+say "Einstellungen"
+info "Container-ID:   $TARGET_CTID"
+info "Hostname:       $CT_HOSTNAME"
+info "Netzwerk:       $([[ "$IP_CIDR" == "dhcp" ]] && echo "DHCP" || echo "$IP_CIDR (Gateway $GATEWAY)")"
+info "Storage:        $STORAGE (Template: $TEMPLATE_STORAGE)"
+info "Größe:          ${CT_MEMORY} MB RAM, ${CT_CORES} vCPU, ${CT_DISK} GB Disk"
+info "Ports:          ${HTTPS_PORT} HTTPS, ${HTTP_PORT} HTTP"
+info "Node.js:        $NODE_VERSION"
+info "Quelle:         $APP_REPO @ $APP_REF"
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  say "Probelauf – es wird nichts verändert"
+  info "Download: https://api.github.com/repos/$APP_REPO/tarball/$APP_REF"
+  info "Aufruf:   deploy/proxmox-create-lxc.sh mit CTID=$TARGET_CTID IP_CIDR=$IP_CIDR"
+  exit 0
+fi
+
+WORK_DIR="$(mktemp -d)"
+mkdir -p "$WORK_DIR/src"
+
+say "App herunterladen ($APP_REPO)"
+TARBALL="$(download_app)"
+info "Paket: $(du -h "$TARBALL" | cut -f1)"
+
+say "Paket entpacken"
+tar -xzf "$TARBALL" -C "$WORK_DIR/src"
+SRC="$(find "$WORK_DIR/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+[[ -n "$SRC" && -f "$SRC/server.mjs" ]] || die "Im Paket fehlt server.mjs – Repository-Aufbau prüfen."
+[[ -f "$SRC/deploy/proxmox-create-lxc.sh" ]] || die "Im Paket fehlt deploy/proxmox-create-lxc.sh."
+
+say "Container einrichten und App installieren"
+CTID="$TARGET_CTID" \
+IP_CIDR="$IP_CIDR" \
+GATEWAY="$GATEWAY" \
+CT_HOSTNAME="$CT_HOSTNAME" \
+STORAGE="$STORAGE" \
+TEMPLATE_STORAGE="$TEMPLATE_STORAGE" \
+BRIDGE="$BRIDGE" \
+CT_MEMORY="$CT_MEMORY" \
+CT_CORES="$CT_CORES" \
+CT_DISK="$CT_DISK" \
+HTTPS_PORT="$HTTPS_PORT" \
+HTTP_PORT="$HTTP_PORT" \
+NODE_VERSION="$NODE_VERSION" \
+DEBIAN_MAJOR="$DEBIAN_MAJOR" \
+APP_TARBALL="$TARBALL" \
+bash "$SRC/deploy/proxmox-create-lxc.sh"
+
+cat <<INFO
+
+Konten im Familienplan (Startpasswort jeweils "blaschke", beim ersten Login ändern):
+  markus  (Admin)   babsi (Admin)   julia (Kind)   manuel (Kind)
+
+Eigene Aufgabenlisten übernehmen:
+  1. Auf dem alten Gerät: Zahnrad → Archiv → "Sicherung herunterladen".
+  2. Im neuen Container: anmelden, Zahnrad → Archiv → Datei importieren.
+     (Konten und Passwörter werden dabei nie überschrieben.)
+
+Nützliche Befehle auf dem Host:
+  pct enter $TARGET_CTID                        # in den Container
+  journalctl -u family-home -f                  # Logs (im Container)
+  bash -c "\$(curl -fsSL $SCRIPT_URL)" --update  # später: Code erneuern, Daten bleiben
+INFO
