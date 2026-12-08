@@ -1,115 +1,111 @@
 #!/usr/bin/env bash
-# Sammelt alles, was man braucht, wenn ein Proxmox-Container nicht startet.
+# Prüft eine bestehende Familienplan-Installation im Debian-Container.
 #
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/diagnose.sh)"
-#   bash -c "$(curl -fsSL …/diagnose.sh)" [CTID]     # anderer Container, Standard 130
 #
-# Das Skript ändert nichts, es liest nur. Ausgabe komplett kopieren und
-# weitergeben – darin steht die Ursache (Proxmox-Version, Storage-Dateisystem,
-# AppArmor, User-Namespaces, Journal des Containers).
+# Das Skript ändert nichts, es liest nur: Dienststatus, Journal, Ports,
+# Zertifikat, Daten, Node.js, Platz – und sagt am Ende, was zu tun ist.
 set -uo pipefail
 
-CTID="${1:-}"
-if [[ -z "$CTID" ]]; then
-  CTID="$(pct list 2>/dev/null | awk 'NR>1 {print $1}' | head -n1 || true)"
-  CTID="${CTID:-130}"
-fi
+APP_DIR="${APP_DIR:-/opt/family-home}"
+DATA_DIR="${DATA_DIR:-/var/lib/family-home}"
+CERT_DIR="${CERT_DIR:-/etc/family-home/certs}"
+SERVICE="family-home.service"
+HTTPS_PORT="${HTTPS_PORT:-443}"
 
 head2() { printf '\n\033[1;36m=== %s ===\033[0m\n' "$*"; }
-kv() { printf '  %-24s %s\n' "$1" "$2"; }
+kv() { printf '  %-22s %s\n' "$1" "$2"; }
+has() { command -v "$1" >/dev/null 2>&1; }
 try() {
-  if command -v "$1" >/dev/null 2>&1; then
+  if has "$1"; then
     "$@" 2>&1 || true
   else
-    printf '  (%s ist auf diesem System nicht vorhanden)\n' "$1"
+    printf '  (%s ist nicht vorhanden)\n' "$1"
   fi
 }
 
-head2 "Familienplan – Diagnose für Container $CTID"
+head2 "Familienplan – Diagnose"
 kv "Datum" "$(date -Is 2>/dev/null || date)"
 kv "Host" "$(hostname 2>/dev/null || echo unbekannt)"
-kv "Kernel" "$(uname -r 2>/dev/null || echo unbekannt)"
-kv "Architektur" "$(dpkg --print-architecture 2>/dev/null || uname -m 2>/dev/null || echo unbekannt)"
-kv "Proxmox" "$(pveversion 2>/dev/null | head -n1 || echo 'pveversion fehlt')"
-kv "LXC" "$(lxc-start --version 2>/dev/null || echo unbekannt)"
-kv "AppArmor aktiv" "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || echo unbekannt)"
-kv "User-Namespaces" "$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo unbekannt)"
-kv "cgroup" "$(stat -fc %T /sys/fs/cgroup 2>/dev/null || echo unbekannt)"
-kv "Systemd (Host)" "$(systemctl --version 2>/dev/null | head -n1 || echo unbekannt)"
+kv "Debian" "$(cat /etc/debian_version 2>/dev/null || echo unbekannt)"
+kv "Architektur" "$(dpkg --print-architecture 2>/dev/null || uname -m)"
+kv "Kernel" "$(uname -r)"
+kv "systemd" "$(systemctl --version 2>/dev/null | head -n1 || echo 'fehlt')"
+kv "Node.js" "$(node --version 2>/dev/null || echo 'nicht installiert')"
+kv "App-Verzeichnis" "$([[ -f $APP_DIR/server.mjs ]] && echo "ok ($APP_DIR)" || echo "FEHLT: $APP_DIR/server.mjs")"
+kv "Daten" "$([[ -f $DATA_DIR/state.json ]] && echo "$(du -h "$DATA_DIR/state.json" 2>/dev/null | cut -f1) in $DATA_DIR" || echo "noch keine ($DATA_DIR)")"
+kv "Platz /opt" "$(df -Pm /opt 2>/dev/null | awk 'NR==2 {print $4" MB frei"}' || echo '?')"
 
-head2 "Proxmox im Detail"
-try pveversion -v | head -n 25
-
-head2 "Storages"
-try pvesm status
-
-head2 "Container $CTID"
-CONF="$(pct config "$CTID" 2>&1 || true)"
-printf '%s\n' "$CONF" | sed 's/^/  /'
-kv "Status" "$(pct status "$CTID" 2>/dev/null || echo 'unbekannt')"
-
-# Storage der Wurzel-Disk und dessen Dateisystem bestimmen: Container-Disks
-# brauchen chown/mknod/xattr, deshalb scheitern NTFS/exFAT/CIFS-Mounts.
-ROOTFS_LINE="$(printf '%s\n' "$CONF" | grep -E '^rootfs:' || true)"
-VOLID="$(printf '%s\n' "$ROOTFS_LINE" | sed -n 's/.*rootfs: *\([^,]*\).*/\1/p')"
-if [[ -n "$VOLID" ]]; then
-  head2 "Wurzel-Disk"
-  kv "Volume" "$VOLID"
-  kv "Storage-Typ" "$(pvesm status 2>/dev/null | awk -v s="${VOLID%%:*}" 'NR>1 && $1==s {print $2}' || true)"
-  ROOTPATH="$(pvesm path "$VOLID" 2>/dev/null || true)"
-  kv "Pfad" "${ROOTPATH:-unbekannt}"
-  if [[ -n "$ROOTPATH" && -e "$ROOTPATH" ]]; then
-    kv "Dateisystem" "$(stat -fc '%T' "$ROOTPATH" 2>/dev/null || echo unbekannt)"
-    kv "Mount-Optionen" "$(findmnt -no FSTYPE,OPTIONS --target "$ROOTPATH" 2>/dev/null | head -n1 || echo unbekannt)"
-  fi
+head2 "Dienst $SERVICE"
+if has systemctl; then
+  systemctl --no-pager --full status "$SERVICE" 2>&1 | head -n 18 || true
+  printf '\n  aktiv: %s / %s\n' \
+    "$(systemctl is-active "$SERVICE" 2>/dev/null || echo unbekannt)" \
+    "$(systemctl is-enabled "$SERVICE" 2>/dev/null || echo unbekannt)"
+else
+  printf '  systemctl fehlt – ohne systemd gibt es keinen Dienst.\n'
 fi
 
-head2 "Journal (pve-container@$CTID)"
-try journalctl -u "pve-container@$CTID" -n 80 --no-pager
+head2 "Journal (letzte 40 Zeilen)"
+try journalctl -u "$SERVICE" -n 40 --no-pager
 
-head2 "Kernel-Meldungen"
-try dmesg | tail -n 40
+head2 "Ports"
+if has ss; then
+  ss -tlnp 2>/dev/null | grep -E ":(${HTTPS_PORT}|80|8080) " || printf '  (nichts auf %s/80/8080)\n' "$HTTPS_PORT"
+else
+  printf '  (ss fehlt – iproute2 installieren)\n'
+fi
+
+head2 "Zertifikat"
+if [[ -f "$CERT_DIR/server.pem" ]]; then
+  kv "Datei" "$CERT_DIR/server.pem"
+  if has openssl; then
+    kv "Gültig bis" "$(openssl x509 -enddate -noout -in "$CERT_DIR/server.pem" 2>/dev/null | cut -d= -f2 || echo '?')"
+    kv "Aussteller" "$(openssl x509 -issuer -noout -in "$CERT_DIR/server.pem" 2>/dev/null | cut -d= -f2- || echo '?')"
+  fi
+  if [[ -f "$CERT_DIR/server-key.pem" ]]; then
+    kv "Schlüssel" "vorhanden"
+  else
+    kv "Schlüssel" "FEHLT"
+  fi
+else
+  kv "Datei" "FEHLT: $CERT_DIR/server.pem"
+fi
+
+head2 "Healthcheck"
+if has curl; then
+  out="$(curl -sk --max-time 8 "https://127.0.0.1:${HTTPS_PORT}/api/health" 2>&1 || true)"
+  printf '  %s\n' "${out:-keine Antwort}"
+else
+  printf '  (curl fehlt)\n'
+fi
 
 head2 "Fazit"
-major="$(pveversion 2>/dev/null | sed -n 's|^pve-manager/\([0-9][0-9]*\).*|\1|p' | head -n1 || true)"
-apparmor="$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null || true)"
-userns="$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || true)"
-fstype=""
-if [[ -n "${ROOTPATH:-}" && -e "${ROOTPATH:-}" ]]; then
-  fstype="$(stat -fc '%T' "$ROOTPATH" 2>/dev/null || true)"
-fi
-
 hint() { printf '  - %s\n' "$*"; }
-if [[ -z "$major" ]]; then
-  hint "pveversion fehlt: das ist kein vollständiges Proxmox VE. Container-Start ist dort nicht möglich."
-elif [[ "$major" -lt 9 ]]; then
-  hint "Proxmox VE $major: Debian-13-Container (systemd 257) starten dort NICHT."
-  hint "Neu bauen mit Debian 12:  DEBIAN_MAJOR=12 bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/install.sh)\""
+active="$(systemctl is-active "$SERVICE" 2>/dev/null || true)"
+if [[ ! -f "$APP_DIR/server.mjs" ]]; then
+  hint "App fehlt unter $APP_DIR – Installation ausführen:"
+  hint "  bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/install.sh)\""
 fi
-if [[ "$apparmor" == "N" ]]; then
-  hint "AppArmor ist deaktiviert -> beim Bauen APPARMOR_UNCONFINED=1 setzen."
+if [[ "$active" != "active" ]]; then
+  hint "Der Dienst läuft nicht (Status: ${active:-unbekannt}) – Ursache steht im Journal oben."
+  hint "Neu starten: systemctl restart $SERVICE"
 fi
-if [[ "$userns" =~ ^[0-9]+$ && "$userns" -eq 0 ]]; then
-  hint "User-Namespaces gesperrt -> beim Bauen PRIVILEGED=1 setzen."
+if [[ -f "$CERT_DIR/server.pem" ]] && has openssl; then
+  if ! openssl x509 -checkend 2592000 -noout -in "$CERT_DIR/server.pem" >/dev/null 2>&1; then
+    hint "Das Zertifikat läuft in unter 30 Tagen ab – neu erzeugen oder ersetzen."
+  fi
 fi
-case "$fstype" in
-  ntfs*|exfat*|vfat*|cifs*|smb*|nfs*|fuseblk*)
-    hint "Die Wurzel-Disk liegt auf $fstype – dort kann ein Container nicht starten."
-    hint "Anderen Storage wählen (local-btrfs, local-lvm, local-zfs) und neu bauen."
-    ;;
-esac
-if printf '%s\n' "$CONF" | grep -q 'features:' && ! printf '%s\n' "$CONF" | grep -q 'features:.*nesting'; then
-  hint "Im Container fehlt nesting (Debian 13 braucht es) – mit FEATURES=nesting=1 neu bauen."
+if has ss && ! ss -H -tln 2>/dev/null | grep -qE "[:.]${HTTPS_PORT}\$"; then
+  hint "Auf Port $HTTPS_PORT lauscht nichts – Dienst gestoppt oder anderer Port."
 fi
-hint "Wenn nicht eindeutig: diese komplette Ausgabe weitergeben."
+hint "Wenn nichts hilft: komplette Ausgabe weitergeben."
 
 cat <<'INFO'
 
-  Neu bauen (Container wird dabei neu angelegt, Daten im Container gehen verloren):
-    pct destroy <CTID> && bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/install.sh)"
+  Installation oder Update:
+    bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/install.sh)" --update
 
-  Varianten für die Umgebung davor:
-    DEBIAN_MAJOR=12      Debian 12 statt 13 (bei Proxmox VE 8 und älter)
-    PRIVILEGED=1         ohne User-Namespace
-    APPARMOR_UNCONFINED=1  ohne AppArmor-Profil
+  Anderer HTTPS-Port (z. B. wenn 443 belegt ist):
+    HTTPS_PORT=8443 bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/install.sh)"
 INFO
