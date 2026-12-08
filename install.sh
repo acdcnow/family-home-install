@@ -20,7 +20,7 @@
 #
 # Alles ist auch per Umgebungsvariable steuerbar:
 #   CTID=131 CT_HOSTNAME=familienplan IP_CIDR=192.168.1.51/24 GATEWAY=192.168.1.1 \
-#   STORAGE=local-lvm CT_MEMORY=512 CT_CORES=1 CT_DISK=4 HTTPS_PORT=443 \
+#   STORAGE=<name aus pvesm status> CT_MEMORY=512 CT_CORES=1 CT_DISK=4 HTTPS_PORT=443 \
 #   NODE_VERSION=lts bash -c "$(curl -fsSL …/install.sh)"
 set -euo pipefail
 
@@ -207,15 +207,20 @@ ask_input() { # $1 prompt, $2 default
   printf '%s' "${out:-$2}"
 }
 
-ask_menu() { # $1 prompt, $2 default tag, rest: tag label pairs
+ask_menu() { # $1 prompt, $2 default tag (leer = keine Vorauswahl), rest: tag label pairs
   local prompt="$1" def="$2"; shift 2
-  local out
+  local out arr=()
+  if [[ -n "$def" ]]; then arr=(--default-item "$def"); fi
   if [[ "$HAVE_WHIPTAIL" -eq 1 ]]; then
-    out="$(wt --default-item "$def" --menu "$prompt" 18 70 8 "$@" 3>&1 1>&2 2>&3)" || return 1
+    out="$(wt ${arr[@]+"${arr[@]}"} --menu "$prompt" 18 70 8 "$@" 3>&1 1>&2 2>&3)" || return 1
   else
     printf '  %s\n' "$prompt" >&2
     printf '    %s\n' "$@" >&2
-    printf '  Auswahl [%s]: ' "$def" >&2
+    if [[ -n "$def" ]]; then
+      printf '  Auswahl [%s]: ' "$def" >&2
+    else
+      printf '  Auswahl: ' >&2
+    fi
     read -r out || return 1
   fi
   printf '%s' "${out:-$def}"
@@ -260,6 +265,16 @@ list_storages() {
     | awk 'NR>1 && $3=="active" { if ($6 ~ /^[0-9]+$/) printf "%s\t%s\t%.0f\n", $1, $2, $6/1048576; else printf "%s\t%s\t?\n", $1, $2 }'
 }
 
+# Kennt der Host diesen Storage (unabhängig vom Inhaltstyp)?
+storage_exists() {
+  pvesm status 2>/dev/null | awk 'NR>1 {print $1}' | grep -qxF "$1"
+}
+
+# Alle Storages als Klartext – für Fehlermeldungen.
+storage_overview() {
+  pvesm status 2>/dev/null | sed 's/^/    /' || true
+}
+
 # Füllt STORAGE_TAGS/STORAGE_LABELS mit den aktiven Storages; STORAGE_FIRST = erster.
 storage_choices() {
   STORAGE_TAGS=(); STORAGE_LABELS=(); STORAGE_FIRST=""
@@ -272,24 +287,17 @@ storage_choices() {
   done < <(list_storages "${1:-rootdir}")
 }
 
-# Fragt den Storage für die Container-Disk ab (Menü der aktiven rootdir-Storages).
+# Fragt den Storage für die Container-Disk ab. Kein Vorbelegen: der Storage wird
+# aus den Storages DIESES Hosts gewählt, es ist keiner fest eingebaut.
 ask_storage() {
-  local i chosen
+  local i chosen name try=0
   storage_choices rootdir
   if [[ ${#STORAGE_TAGS[@]} -eq 0 ]]; then
-    warn "Kein Storage mit Inhalt \"rootdir\" gefunden."
-    warn "Datacenter -> Storage -> gewünschten Storage bearbeiten -> Inhalt \"Disk image\" aktivieren."
-    chosen="$(ask_input "Storage-Name für die Container-Disk" "${STORAGE:-local-btrfs}")" || die "Abgebrochen."
-    STORAGE="${chosen:-${STORAGE:-local-btrfs}}"
-    return 0
+    die "Kein Storage mit Inhalt \"rootdir\" gefunden.
+  Datacenter -> Storage -> gewünschten Storage bearbeiten -> Inhalt \"Disk image\" aktivieren.
+  Vorhandene Storages:
+$(storage_overview)"
   fi
-
-  local def="${STORAGE:-$STORAGE_FIRST}"
-  local found=0
-  for t in "${STORAGE_TAGS[@]}"; do
-    [[ "$t" == "$def" ]] && { found=1; break; }
-  done
-  [[ "$found" == "1" ]] || def="$STORAGE_FIRST"
 
   local args=()
   for i in "${!STORAGE_TAGS[@]}"; do
@@ -297,12 +305,24 @@ ask_storage() {
   done
   args+=(manual "Anderen Storage-Namen eingeben")
 
-  chosen="$(ask_menu "Storage für die Container-Disk" "$def" "${args[@]}")" || die "Abgebrochen."
-  if [[ "$chosen" == "manual" ]]; then
-    chosen="$(ask_input "Storage-Name für die Disk" "$def")" || die "Abgebrochen."
-  fi
-  STORAGE="${chosen:-$def}"
-  info "Disk-Storage:   $STORAGE"
+  while :; do
+    try=$((try + 1))
+    # Nur ein ausdrücklich gesetzter STORAGE wird vorbelegt – sonst nichts.
+    chosen="$(ask_menu "Auf welchem Storage soll der Container liegen?" "${STORAGE_ENV:-}" "${args[@]}")" || die "Abgebrochen."
+    if [[ "$chosen" == "manual" || -z "$chosen" ]]; then
+      name="$(ask_input "Storage-Name für die Container-Disk" "")" || die "Abgebrochen."
+    else
+      name="$chosen"
+    fi
+    if [[ -n "$name" ]] && storage_exists "$name"; then
+      STORAGE="$name"
+      info "Disk-Storage:   $STORAGE"
+      return 0
+    fi
+    warn "\"$name\" ist auf diesem Host kein Storage. Vorhandene Storages:"
+    storage_overview >&2 || true
+    [[ $try -lt 3 ]] || die "Kein gültiger Storage gewählt."
+  done
 }
 
 find_ctid_by_hostname() {
@@ -431,10 +451,13 @@ if [[ "$UPDATE_ONLY" -eq 1 ]]; then
 fi
 
 TARGET_CTID="${CTID:-$(free_ctid)}"
-STORAGE="${STORAGE:-$(first_storage rootdir)}"
-STORAGE="${STORAGE:-local-lvm}"
-TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-$(first_storage vztmpl)}"
-TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-local}"
+# Nur ein ausdrücklich gesetzter STORAGE dient als Vorbelegung – es gibt keinen
+# eingebauten Standard-Storage.
+STORAGE_ENV="${STORAGE:-}"
+if [[ -n "$STORAGE_ENV" ]] && ! storage_exists "$STORAGE_ENV"; then
+  die "Storage \"$STORAGE_ENV\" existiert auf diesem Host nicht. Vorhandene Storages:
+$(storage_overview)"
+fi
 
 TOKEN="$(get_token)" || die "Ohne Token lässt sich das private Repository nicht laden."
 [[ "$DRY_RUN" -eq 1 ]] || preflight_access
@@ -497,6 +520,21 @@ if [[ "$UPDATE_ONLY" -eq 0 && "$ASSUME_DEFAULTS" -eq 0 && "$DRY_RUN" -eq 0 ]]; t
 
 Jetzt installieren?"
   ask_yesno "$summary" || { echo "Abgebrochen."; exit 0; }
+fi
+
+# Ohne Rückfragen (--defaults/--update) wird der Storage automatisch bestimmt,
+# aber nie ein Name fest angenommen.
+if [[ -z "$STORAGE" ]]; then
+  STORAGE="$(first_storage rootdir)"
+  [[ -n "$STORAGE" ]] || die "Kein Storage für Container-Disks gefunden. Vorhandene Storages:
+$(storage_overview)
+  Inhalt \"Disk image\" aktivieren oder mit STORAGE=<Name> einen vorgeben."
+fi
+if [[ -z "$TEMPLATE_STORAGE" ]]; then
+  TEMPLATE_STORAGE="$(first_storage vztmpl)"
+  [[ -n "$TEMPLATE_STORAGE" ]] || die "Kein Storage für Container-Templates gefunden. Vorhandene Storages:
+$(storage_overview)
+  Inhalt \"Container template\" aktivieren oder mit TEMPLATE_STORAGE=<Name> einen vorgeben."
 fi
 
 say "Einstellungen"

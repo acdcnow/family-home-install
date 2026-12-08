@@ -14,10 +14,17 @@ Dienstbenutzer, Datenordner, selbstsigniertes Zertifikat und einen
 `systemd`-Dienst mit Autostart und Healthcheck. Am Ende steht die Adresse im
 Heimnetz.
 
-Bei der Storage-Frage stehen alle aktiven Storages mit Typ und freiem Platz zur
-Auswahl – z. B. `local-btrfs (btrfs, 199 GiB frei)`, `local-lvm (lvmthin, …)`,
-`AddedDrive (dir, …)`. Der erste Eintrag ist vorbelegt; über *Anderen
-Storage-Namen eingeben* geht auch ein Name, der nicht in der Liste steht.
+Bei der Storage-Frage stehen **alle Storages dieses Hosts** mit Typ und freiem
+Platz zur Auswahl, z. B. `local-zfs (zfspool, 99 GiB frei)` oder
+`local-btrfs (btrfs, 199 GiB frei)`. Es ist **kein** Storage eingebaut und keiner
+vorbelegt – die Auswahl kommt ausschließlich aus `pvesm status`. Ein Name, der
+nicht in der Liste steht, lässt sich über *Anderen Storage-Namen eingeben*
+eintragen; er wird geprüft, und bei einem Tippfehler kommt die Liste erneut.
+
+Nur wenn `STORAGE=<Name>` ausdrücklich gesetzt ist, ist dieser Wert im Menü
+vorbelegt (und wird vorher geprüft). Ohne Rückfragen (`--defaults`) wird der
+erste aktive Storage mit Inhalt *Disk image* genommen – auch das ist eine
+Erkennung des Hosts, kein fester Name.
 
 ## Token
 
@@ -130,7 +137,7 @@ Weitere Stellschrauben:
 | `FEATURES` | Standard `nesting=1` (systemd 257); `FEATURES=` leer schaltet es ab, `FEATURES=keyctl=1` ist eine Alternative |
 | `PRIVILEGED=1` bzw. `--privileged` | Container ohne User-Namespace – wenn der Host keine User-Namespaces kann |
 | `APPARMOR_UNCONFINED=1` bzw. `--no-apparmor` | schreibt `lxc.apparmor.profile: unconfined` in die Container-Config |
-| `STORAGE=<Name>` | Disk-Storage fest vorgeben (z. B. `local-btrfs`) |
+| `STORAGE=<Name>` | Disk-Storage fest vorgeben (wird geprüft, sonst Liste der vorhandenen) |
 | `SWAP=<MB>` | eigenes Swap-Limit setzen (Standard: Proxmox-Vorgabe) |
 | `pvesm status`, `df -h` | Storage aktiv? Platz vorhanden? |
 
@@ -217,7 +224,7 @@ Der Container braucht **512 MB RAM, 1 vCPU, 4 GB Disk**; die App selbst hat
 | --- | --- |
 | „Der GitHub-Token hat keinen Zugriff auf …" (404) | Fine-grained Token umfasst das Repository nicht → *Repository access* bzw. *Contents: Read-only* ergänzen |
 | „Der GitHub-Token ist ungültig oder abgelaufen" (401) | neuen Token erzeugen |
-| `pct create … storage 'local-lvm' does not exist` | `STORAGE=<name>` setzen (`pvesm status` zeigt die Namen) |
+| `pct create … does not exist` | Storage-Namen prüfen – `pvesm status` zeigt alle Namen; der Installer prüft `STORAGE` bereits vorher und listet die vorhandenen auf |
 | Container bekommt keine DHCP-Adresse | im Router nachsehen oder `IP_CIDR=192.168.x.y/24 GATEWAY=…` setzen |
 | `debian-13-standard` nicht gefunden | `pveam update`; ältere Hosts: `DEBIAN_MAJOR=12` |
 | Node.js-Installation scheitert | `NODE_VERSION=24` setzen (NodeSource hat noch kein Repository für die neueste Version) |
