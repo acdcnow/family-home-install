@@ -107,19 +107,41 @@ HTTPS_PORT=8443 HTTP_PORT=8080 APP_DIR=/srv/family-home \
 ## Was danach zu tun ist
 
 1. **Startpasswort ändern** – Konten `markus`, `babsi` (Admin), `julia`,
-   `manuel` (Kinder); Startpasswort ist `blaschke`.
-2. **Eigene Aufgabenlisten einspielen**: auf dem alten Gerät Zahnrad → *Archiv* →
-   Sicherung herunterladen, im neuen System anmelden und dort importieren.
-   Konten und Passwörter werden dabei nie überschrieben.
-3. **Zertifikat**: das selbstsignierte Zertifikat erzeugt im Browser eine
+   `manuel` (Kinder); Startpasswort ist `blaschke`. Markus und Babsi können im
+   Zahnrad-Dialog unter *Konten* für jedes Konto direkt ein neues Passwort setzen.
+2. **Zertifikat**: das selbstsignierte Zertifikat erzeugt im Browser eine
    Warnung („Weiter zu …"). Für warnungsfreien Zugriff die Zertifikatsdateien
    `server.pem` und `server-key.pem` nach `/etc/family-home/certs` kopieren und
    `systemctl restart family-home` ausführen.
-4. **Feste Adresse**: im Router eine DHCP-Reservierung für die Container-MAC
+3. **Feste Adresse**: im Router eine DHCP-Reservierung für die Container-MAC
    eintragen oder dem Container in Proxmox eine feste IP geben.
 
 Die Adresse steht am Ende der Installation (z. B. `https://192.168.1.50/`).
 Im Container selbst zeigt sie `hostname -I`.
+
+## Später aktualisieren
+
+Nach der Installation liegt auf dem Server ein eigenes Update-Werkzeug:
+
+```bash
+family-home-update            # lädt den neuesten Stand, Daten bleiben erhalten
+family-home-update --check     # nur nachsehen, ob es etwas Neues gibt
+family-home-update --force     # auch bei gleichem Stand neu installieren
+```
+
+Den Token einmalig ablegen, damit nicht jeder Lauf danach fragt:
+
+```bash
+family-home-update --token github_pat_xxx --save-token --check
+# → /etc/family-home/github-token (chmod 600)
+```
+
+Das Skript vergleicht den installierten Stand (`/etc/family-home/install-info`)
+mit dem Branch, tauscht Code und `deploy/` in `/opt/family-home`, startet den
+Dienst neu und prüft `/api/health`. Startet der Dienst nicht, werden
+`server.mjs` und `index.html` aus einer Sicherung zurückgeholt.
+
+Alternativ der Einzeiler von hier: `… install.sh --update`.
 
 ## Wie es funktioniert
 
@@ -135,8 +157,10 @@ Im Container selbst zeigt sie `hostname -I`.
 5. **`deploy/install-in-lxc.sh`** – Node.js-LTS über NodeSource, Benutzer
    `familienplan`, `/var/lib/family-home`, `/etc/family-home/certs`,
    selbstsigniertes Zertifikat (3 Jahre), `family-home.service` mit
-   `ProtectSystem=strict`, Healthcheck über `/api/health`.
-6. **Abschluss** – Konten, Import-Hinweis, Update- und Diagnose-Befehl.
+   `ProtectSystem=strict`, Healthcheck über `/api/health`; richtet
+   `family-home-update` unter `/usr/local/sbin` ein.
+6. **Stand notieren** – Commit von `main` nach `/etc/family-home/install-info`.
+7. **Abschluss** – Konten, Import-Hinweis, Update- und Diagnose-Befehl.
 
 Der Lauf ist **wiederholbar**: `--update` ersetzt den Code, lässt Daten
 (`/var/lib/family-home`) und Zertifikate unberührt.
@@ -164,6 +188,8 @@ Gültigkeit des Zertifikats, den Datenordner, den Healthcheck und am Ende ein
 | Node.js-Installation scheitert | `--node-version 24` setzen (NodeSource hat noch kein Repository für die allerneueste Hauptversion) |
 | Oberfläche meldet Zertifikatswarnung | erwartet bei selbstsigniertem Zertifikat (siehe oben) |
 | `apt-get` scheitert (DNS/Proxy) | Netz des Containers prüfen: `getent hosts deb.debian.org` |
+| `family-home-update` meldet „Ohne Token" | `family-home-update --token <PAT> --save-token --check` |
+| Update, aber Dienst startet nicht | das Werkzeug rollt automatisch zurück und zeigt `journalctl`; Ursache beheben, dann erneut aktualisieren |
 
 Dienst direkt steuern:
 
@@ -179,6 +205,9 @@ systemctl restart family-home
 | --- | --- |
 | `install.sh` | Ein-Befehl-Installer, **im Debian-Container** ausführen |
 | `diagnose.sh` | liest nur: Dienst, Journal, Ports, Zertifikat, Healthcheck, Fazit |
+
+Auf dem Server selbst liegt nach der Installation `family-home-update`
+(`deploy/family-home-update.sh` aus dem App-Repository).
 
 Der eigentliche Code, die Tests und die ausführliche Anleitung liegen im privaten
 Repository `acdcnow/family-home` (dort: `deploy/README.md`).

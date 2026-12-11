@@ -285,6 +285,31 @@ download_app() { # setzt SRC auf das entpackte Verzeichnis
   SRC="$src"
 }
 
+# --------------------------------------------------------------- Version ---
+# Notiert den installierten Commit, damit "family-home-update --check" sofort
+# sagen kann, ob es etwas Neues gibt. Ohne Token/API bleibt der Eintrag weg.
+write_install_info() { # nur nach einer echten Installation
+  [[ -d /etc/family-home ]] || return 0
+  local sha
+  sha="$(curl -fsS --max-time 20 \
+    -H "Authorization: Bearer $TOKEN" \
+    -H 'Accept: application/vnd.github+json' \
+    "https://api.github.com/repos/$APP_REPO/commits/$APP_REF" 2>/dev/null \
+    | tr ',' '\n' \
+    | sed -n 's/.*"sha"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{7,40\}\)".*/\1/p' \
+    | head -n 1)"
+  [[ -n "$sha" ]] || return 0
+  {
+    printf 'sha=%s\n' "$sha"
+    printf 'ref=%s\n' "$APP_REF"
+    printf 'repo=%s\n' "$APP_REPO"
+    printf 'installed=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  } > /etc/family-home/install-info
+  chmod 0644 /etc/family-home/install-info
+  info "Stand: ${sha:0:12} in /etc/family-home/install-info"
+  return 0
+}
+
 # --------------------------------------------------------------- Installation ---
 if [[ "$UPDATE_ONLY" -eq 1 ]]; then
   [[ -f "$APP_DIR/server.mjs" ]] || die "$APP_DIR enthält keine Installation (server.mjs fehlt)."
@@ -329,6 +354,7 @@ if [[ "${FH_SKIP_INSTALL:-0}" == "1" ]]; then
 else
   export APP_DIR DATA_DIR CERT_DIR SERVICE_USER HTTPS_PORT HTTP_PORT NODE_VERSION
   bash "$APP_DIR/deploy/install-in-lxc.sh"
+  write_install_info
 fi
 
 cat <<INFO
@@ -341,6 +367,9 @@ Eigene Aufgabenlisten übernehmen:
   2. Hier anmelden, Einstellungen -> Archiv -> Datei importieren.
 
 Später aktualisieren (Daten bleiben erhalten):
+  family-home-update                 # auf dem Server, lädt den neuesten Stand
+  family-home-update --check         # nur nachsehen, ob es etwas Neues gibt
+
   bash -c "\$(curl -fsSL $SCRIPT_URL)" --update
 
 Wenn etwas klemmt:
