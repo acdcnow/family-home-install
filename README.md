@@ -121,12 +121,22 @@ Im Container selbst zeigt sie `hostname -I`.
 
 ## Später aktualisieren
 
-Nach der Installation liegt auf dem Server ein eigenes Update-Werkzeug:
+**Auf einem Server, der das Werkzeug noch nicht hat** (z. B. eine Installation von
+vor dieser Version) – ein Befehl, der es einrichtet und sofort ausführt:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/acdcnow/family-home-install/main/update.sh)"
+```
+
+`update.sh` holt `deploy/family-home-update.sh` aus dem Quell-Repository, legt es
+als `/usr/local/sbin/family-home-update` ab und startet es. Danach liegt auf dem
+Server ein eigenes Update-Werkzeug:
 
 ```bash
 family-home-update            # lädt den neuesten Stand, Daten bleiben erhalten
 family-home-update --check     # nur nachsehen, ob es etwas Neues gibt
 family-home-update --force     # auch bei gleichem Stand neu installieren
+family-home-update --refresh   # (über update.sh) das Werkzeug selbst erneuern
 ```
 
 Den Token einmalig ablegen, damit nicht jeder Lauf danach fragt:
@@ -141,7 +151,7 @@ mit dem Branch, tauscht Code und `deploy/` in `/opt/family-home`, startet den
 Dienst neu und prüft `/api/health`. Startet der Dienst nicht, werden
 `server.mjs` und `index.html` aus einer Sicherung zurückgeholt.
 
-Alternativ der Einzeiler von hier: `… install.sh --update`.
+Alternativ der Installer: `… install.sh --update`.
 
 ## Wie es funktioniert
 
@@ -204,6 +214,7 @@ systemctl restart family-home
 | Datei | Zweck |
 | --- | --- |
 | `install.sh` | Ein-Befehl-Installer, **im Debian-Container** ausführen |
+| `update.sh` | Einzeiler für bestehende Installationen: richtet `family-home-update` ein und startet es |
 | `diagnose.sh` | liest nur: Dienst, Journal, Ports, Zertifikat, Healthcheck, Fazit |
 
 Auf dem Server selbst liegt nach der Installation `family-home-update`
